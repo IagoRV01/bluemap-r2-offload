@@ -246,28 +246,65 @@ int parse_duration(const char *s, long long *seconds)
 
 int parse_size(const char *s, unsigned long long *bytes)
 {
+    static const struct {
+        const char *suffix;
+        unsigned long long mult;
+    } units[] = {
+        {"", 1ULL},
+        {"B", 1ULL},
+        {"k", 1ULL << 10}, {"K", 1ULL << 10}, {"KiB", 1ULL << 10},
+        {"M", 1ULL << 20}, {"MiB", 1ULL << 20},
+        {"G", 1ULL << 30}, {"GiB", 1ULL << 30},
+        {"T", 1ULL << 40}, {"TiB", 1ULL << 40},
+        {"kB", 1000ULL}, {"KB", 1000ULL},
+        {"MB", 1000000ULL},
+        {"GB", 1000000000ULL},
+        {"TB", 1000000000000ULL},
+    };
+
     if (s == NULL || *s < '0' || *s > '9')
         return -1;
-    errno = 0;
-    char *end;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno != 0 || end == s)
-        return -1;
-    unsigned long long mult;
-    if (*end == '\0')
-        mult = 1;
-    else if (strcmp(end, "k") == 0 || strcmp(end, "K") == 0)
-        mult = 1ULL << 10;
-    else if (strcmp(end, "M") == 0)
-        mult = 1ULL << 20;
-    else if (strcmp(end, "G") == 0)
-        mult = 1ULL << 30;
-    else
-        return -1;
-    if (v > ULLONG_MAX / mult)
-        return -1;
-    *bytes = v * mult;
-    return 0;
+
+    /* Integer part. */
+    unsigned long long ip = 0;
+    const char *p = s;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (ip > (ULLONG_MAX - 9) / 10)
+            return -1;
+        ip = ip * 10 + (unsigned long long)(*p - '0');
+    }
+
+    /* Optional fraction, up to 9 digits ("9.5GB", or "9,5GB"). */
+    unsigned long long frac = 0, scale = 1;
+    if (*p == '.' || *p == ',') {
+        p++;
+        if (*p < '0' || *p > '9')
+            return -1;
+        for (; *p >= '0' && *p <= '9'; p++) {
+            if (scale >= 1000000000ULL)
+                return -1;
+            frac = frac * 10 + (unsigned long long)(*p - '0');
+            scale *= 10;
+        }
+    }
+
+    for (size_t i = 0; i < sizeof units / sizeof units[0]; i++) {
+        if (strcmp(p, units[i].suffix) != 0)
+            continue;
+        unsigned long long mult = units[i].mult;
+        if (scale > 1 && mult == 1)
+            return -1; /* fractions of a byte */
+        if (ip > ULLONG_MAX / mult)
+            return -1;
+        unsigned long long v = ip * mult;
+        /* frac / scale < 1, so this cannot exceed mult; split to avoid overflow. */
+        unsigned long long fv = (mult / scale) * frac + (mult % scale) * frac / scale;
+        if (v > ULLONG_MAX - fv)
+            return -1;
+        *bytes = v + fv;
+        return 0;
+    }
+    return -1;
 }
 
 int parse_long(const char *s, long min, long max, long *out)

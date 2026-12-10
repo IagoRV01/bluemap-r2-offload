@@ -50,7 +50,10 @@ int uri_encode(const char *s, bool encode_slash, char *out, size_t outsz);
  * Returns 0 on success, -1 on malformed or overflowing input. */
 int parse_duration(const char *s, long long *seconds);
 
-/* Parses "1048576", "512k", "64M", "1G" (binary units). Returns 0 or -1. */
+/* Parses sizes like "1048576", "64M", "9.5GB", "2GiB". k/K/M/G/T and
+ * KiB/MiB/GiB/TiB are binary (1024^n); kB/KB/MB/GB/TB are decimal (1000^n).
+ * Up to 9 fractional digits are accepted with a unit, after '.' or ','.
+ * Returns 0 or -1. */
 int parse_size(const char *s, unsigned long long *bytes);
 
 /* Parses a decimal integer in [min, max]. Returns 0 or -1. */

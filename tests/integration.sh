@@ -18,10 +18,12 @@ fi
 # Never send test traffic through a proxy, and never pick up real settings.
 unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
 unset R2_ACCOUNT_ID R2_ENDPOINT R2_REGION R2_PREFIX R2_CA_BUNDLE JOURNAL_STREAM
+unset R2_MAX_BUCKET_SIZE R2_STATE_DIR STATE_DIRECTORY
 export NO_PROXY='*' no_proxy='*'
 export R2_ACCESS_KEY_ID=test-access-key R2_SECRET_ACCESS_KEY=test-secret-key R2_BUCKET=tiles
 
 WORK=$(mktemp -d)
+export XDG_STATE_HOME=$WORK/state
 SRV_PID=
 cleanup() {
     [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
@@ -104,6 +106,25 @@ exists() { [ -e "$1" ] || [ -L "$1" ]; }
 gone() { ! exists "$1"; }
 out_has() { grep -q -- "$1" "$WORK/out"; }
 nputs() { grep -c '"PUT"' "$LOG" || true; }
+ngets() { grep -c '"GET"' "$LOG" || true; }
+store_bytes() { find "$STORE" -path "$STORE/.meta" -prune -o -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}'; }
+statef() { echo "$XDG_STATE_HOME/bluemap-r2-offload/usage-tiles.state"; }
+seed() { # seed relpath size: an object already in the bucket
+    mkdir -p "$(dirname "$STORE/$1")"
+    head -c "$2" /dev/urandom >"$STORE/$1"
+}
+# Every tile either is still local and intact, or is in the bucket intact.
+consistent() {
+    local t
+    for t in maps/world/tiles/0/x1/z2.prbm.gz maps/world/tiles/0/x-1/2/z-3.prbm.gz \
+             maps/nether/tiles/0/x0/z0.prbm maps/world/tiles/0/x2/z2.prbm; do
+        if [ -e "$W/$t" ]; then
+            cmp -s "$W/$t" "$ORIG/$t" || return 1
+        else
+            cmp -s "$STORE/$t" "$ORIG/$t" || return 1
+        fi
+    done
+}
 nobjects() { find "$STORE" -path "$STORE/.meta" -prune -o -type f -print | wc -l; }
 rc_is() { [ "$RC" = "$1" ]; }
 
@@ -113,7 +134,7 @@ make_tree
 run -n "$W"
 check "dry run exits 0" rc_is 0
 check "dry run reports the candidates" out_has "would upload maps/world/tiles/0/x1/z2.prbm.gz"
-check "dry run sends no request" [ "$(nputs)" = 0 ]
+check "dry run sends no request (not even a listing)" [ ! -s "$LOG" ]
 check "dry run deletes nothing" exists "$W/maps/world/tiles/0/x1/z2.prbm.gz"
 check "dry run leaves leftovers alone" exists "$W/maps/world/tiles/0/x3/z3.prbm.gz.r2offload-999999-1.tmp"
 check "dry run needs no credentials" env -u R2_SECRET_ACCESS_KEY -u R2_ACCESS_KEY_ID "$BIN" -n "$W" >/dev/null 2>&1
@@ -299,6 +320,113 @@ check "maps dir as root exits 0" rc_is 0
 check "maps dir as root works" gone "$W/maps/world/tiles/0/x1/z2.prbm.gz"
 check "keys relative to maps dir" same "$STORE/world/tiles/0/x1/z2.prbm.gz" "$ORIG/maps/world/tiles/0/x1/z2.prbm.gz"
 stop_server
+
+echo "# bucket size limit"
+start_server
+make_tree
+seed other/object.bin 5000
+run --max-bucket-size 9000 -j 1 "$W"
+check "limited run exits 0" rc_is 0
+check "bucket listed first" [ "$(ngets)" = 1 ]
+check "bucket stays under the limit" [ "$(store_bytes)" -le 9000 ]
+check "limit reached reported" out_has "bucket size limit reached"
+check "some tiles kept locally" exists "$W/maps/world/tiles/0/x1/z2.prbm.gz"
+check "every tile local or uploaded, intact" consistent
+check "state file written" grep -q '^clean=1$' "$(statef)"
+check "state remembers the usage" grep -q "^bytes=$(store_bytes)\$" "$(statef)"
+: >"$LOG"
+run --max-bucket-size 9000 "$W"
+check "second limited run exits 0" rc_is 0
+check "saved state reused: no listing" [ "$(ngets)" = 0 ]
+check "still under the limit after the second run" [ "$(store_bytes)" -le 9000 ]
+check "estimate still matches the bucket" grep -q "^bytes=$(store_bytes)\$" "$(statef)"
+check "tiles still consistent" consistent
+: >"$LOG"
+run --max-bucket-size 1MB --resync "$W"
+check "--resync lists the bucket" [ "$(ngets)" = 1 ]
+check "raised limit uploads the rest" gone "$W/maps/world/tiles/0/x1/z2.prbm.gz"
+check "all tiles accounted for" consistent
+check "estimate matches the bucket" grep -q "^bytes=$(store_bytes)\$" "$(statef)"
+: >"$LOG"
+sed -i 's/^clean=1$/clean=0/' "$(statef)"
+run --max-bucket-size 1MB "$W"
+check "dirty state forces a listing" [ "$(ngets)" = 1 ]
+: >"$LOG"
+run --max-bucket-size 1MB --resync-interval 0 "$W"
+check "--resync-interval 0 lists every scan" [ "$(ngets)" = 1 ]
+: >"$LOG"
+run --max-bucket-size 0 "$W"
+check "no limit: no listing" [ "$(ngets)" = 0 ]
+stop_server
+
+echo "# bucket already over the limit"
+start_server
+make_tree
+seed big.bin 20000
+run --max-bucket-size 10000 "$W"
+check "over-limit run exits 0" rc_is 0
+check "over-limit: nothing uploaded" [ "$(nputs)" = 0 ]
+check "over-limit: nothing deleted" same "$W/maps/world/tiles/0/x1/z2.prbm.gz" "$ORIG/maps/world/tiles/0/x1/z2.prbm.gz"
+stop_server
+
+echo "# paginated listing with tricky keys and tokens"
+start_server --page-size 2
+make_tree
+total=0
+for k in "a b.bin" "c&d<e>.bin" "x/y'z\".bin" "plus+eq=.bin" "ñ.bin" "z1.bin" "z2.bin"; do
+    seed "$k" 1000
+    total=$((total + 1000))
+done
+run --max-bucket-size 9.5GB "$W"
+check "paginated run exits 0" rc_is 0
+check "every page requested" [ "$(ngets)" = 4 ]
+check "listed size is the sum of all objects" out_has "measuring bucket usage"
+check "estimate equals real bucket size" grep -q "^bytes=$(store_bytes)\$" "$(statef)"
+check "objects counted across pages" grep -q '^objects=7$' "$(statef)"
+stop_server
+
+echo "# default limit and config key"
+start_server
+make_tree
+run "$W"
+check "default limit is 9.5 GB" out_has "of 8.8 GiB"
+R2_MAX_BUCKET_SIZE='9,5GB' run "$W"
+check "comma decimal accepted" rc_is 0
+R2_MAX_BUCKET_SIZE='lots' run "$W"
+check "invalid limit rejected" rc_is 2
+stop_server
+
+echo "# listing failures upload nothing"
+start_server --list-status 500
+make_tree
+run --retries 2 "$W"
+check "listing 5xx exits 1" rc_is 1
+check "listing 5xx: no upload" [ "$(nputs)" = 0 ]
+check "listing 5xx: nothing deleted" same "$W/maps/world/tiles/0/x1/z2.prbm.gz" "$ORIG/maps/world/tiles/0/x1/z2.prbm.gz"
+stop_server
+start_server --list-status 403
+make_tree
+run "$W"
+check "listing 403 is fatal" rc_is 3
+check "listing 403: no upload" [ "$(nputs)" = 0 ]
+stop_server
+
+echo "# one process per bucket"
+if command -v flock >/dev/null; then
+    start_server
+    make_tree
+    mkdir -p "$XDG_STATE_HOME/bluemap-r2-offload"
+    flock "$XDG_STATE_HOME/bluemap-r2-offload/usage-tiles.lock" sleep 3 &
+    lock_pid=$!
+    sleep 0.5
+    run "$W"
+    check "second writer to the same bucket refused" rc_is 4
+    check "bucket lock message" out_has "already uploading to bucket tiles"
+    wait "$lock_pid"
+    stop_server
+else
+    echo "  skip - flock(1) not installed"
+fi
 
 echo "# --max-size and --max-files"
 start_server

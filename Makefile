@@ -21,7 +21,7 @@ LIBS         = $(shell $(PKG_CONFIG) --libs libcurl libcrypto)
 ALL_CFLAGS   = $(BASE_CFLAGS) $(CPPFLAGS) $(CFLAGS)
 ALL_LDFLAGS  = $(BASE_LDFLAGS) $(LDFLAGS)
 
-SRC = src/util.c src/s3.c src/tile.c src/offload.c
+SRC = src/util.c src/s3.c src/tile.c src/offload.c src/quota.c
 OBJ = $(SRC:.c=.o)
 HDR = $(wildcard src/*.h)
 

@@ -58,4 +58,9 @@ enum s3_result s3_put_object(s3_client *c, const char *key,
                              const char *content_type, const char *content_encoding,
                              char *err, size_t errsz);
 
+/* Sums the size of every object in the bucket with ListObjectsV2 (1000
+ * objects per request; each page is retried up to `retries` times). */
+enum s3_result s3_bucket_usage(s3_client *c, int retries, unsigned long long *bytes,
+                               unsigned long long *objects, char *err, size_t errsz);
+
 #endif

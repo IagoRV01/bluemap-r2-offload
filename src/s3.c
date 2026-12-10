@@ -4,6 +4,8 @@
 #include "util.h"
 
 #include <curl/curl.h>
+#include <errno.h>
+#include <limits.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <stdio.h>
@@ -265,9 +267,11 @@ struct upload_src {
     size_t off;
 };
 
+/* Response body, kept up to `limit` bytes; `overflow` is set beyond that. */
 struct resp_body {
-    char buf[2048];
-    size_t len;
+    struct sbuf sb;
+    size_t limit;
+    bool overflow;
 };
 
 static size_t read_cb(char *buf, size_t size, size_t nitems, void *ud)
@@ -294,11 +298,12 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *ud)
 {
     struct resp_body *r = ud;
     size_t n = size * nmemb;
-    size_t room = sizeof r->buf - 1 - r->len;
+    size_t room = r->limit > r->sb.len ? r->limit - r->sb.len : 0;
     size_t take = n < room ? n : room;
-    memcpy(r->buf + r->len, ptr, take);
-    r->len += take;
-    r->buf[r->len] = '\0';
+    if (take < n)
+        r->overflow = true;
+    if (take > 0)
+        sbuf_append(&r->sb, ptr, take);
     return n; /* swallow the rest */
 }
 
@@ -378,69 +383,63 @@ static struct curl_slist *add_header(struct curl_slist *list, bool *ok, const ch
     return l;
 }
 
-enum s3_result s3_put_object(s3_client *c, const char *key,
-                             const unsigned char *data, size_t len,
-                             const char *content_type, const char *content_encoding,
-                             char *err, size_t errsz)
+static void format_amz_date(char out[17])
+{
+    time_t now = time(NULL);
+    struct tm tm;
+    if (gmtime_r(&now, &tm) == NULL || strftime(out, 17, "%Y%m%dT%H%M%SZ", &tm) != 16)
+        out[0] = '\0';
+}
+
+/* Sends one signed request. `path` must already be URI-encoded and `query`
+ * must be a canonical query string (sorted, encoded) or "". When `upload`
+ * is true, `data` is sent as the body of a PUT. `extra` are additional
+ * signed headers. The response body is stored in `resp` (up to resp_limit
+ * bytes). Returns the classified outcome; `err` describes failures. */
+static enum s3_result s3_request(s3_client *c, const char *method, const char *path, const char *query,
+                                 bool upload, const unsigned char *data, size_t len,
+                                 const struct sigv4_header *extra, size_t nextra,
+                                 struct resp_body *resp, char *err, size_t errsz)
 {
     const struct s3_config *cfg = c->cfg;
     err[0] = '\0';
 
-    if (key[0] == '\0' || strlen(key) > MAX_KEY_LEN) {
-        snprintf(err, errsz, "invalid object key length");
-        return S3_FAILED;
-    }
-
-    /* Payload digests. */
     char payload_hash[65];
-    unsigned char md5[EVP_MAX_MD_SIZE];
-    unsigned int md5len = 0;
-    char md5_b64[32];
-    if (sha256_hex(data, len, payload_hash) != 0 ||
-        !EVP_Digest(data, len, md5, &md5len, EVP_md5(), NULL) || md5len != 16 ||
-        base64_encode(md5, 16, md5_b64, sizeof md5_b64) != 0) {
+    if (sha256_hex(upload ? (const void *)data : (const void *)"", upload ? len : 0, payload_hash) != 0) {
         snprintf(err, errsz, "failed to hash payload");
         return S3_FAILED;
     }
 
-    /* Path-style URL: /<bucket>/<key>, key URI-encoded (slashes kept). */
-    char enc_key[MAX_KEY_LEN * 3 + 1];
-    char path[sizeof enc_key + 80];
-    if (uri_encode(key, false, enc_key, sizeof enc_key) != 0) {
-        snprintf(err, errsz, "object key too long");
-        return S3_FAILED;
-    }
-    snprintf(path, sizeof path, "/%s/%s", cfg->bucket, enc_key);
-
-    char url[sizeof path + sizeof cfg->endpoint];
-    snprintf(url, sizeof url, "%s%s", cfg->endpoint, path);
-
     char amz_date[17];
-    time_t now = time(NULL);
-    struct tm tm;
-    if (gmtime_r(&now, &tm) == NULL || strftime(amz_date, sizeof amz_date, "%Y%m%dT%H%M%SZ", &tm) != 16) {
+    format_amz_date(amz_date);
+    if (amz_date[0] == '\0') {
         snprintf(err, errsz, "clock error");
         return S3_RETRYABLE;
     }
 
-    struct sigv4_header hdrs[8];
+    struct sigv4_header hdrs[MAX_SIGNED_HEADERS];
     size_t nh = 0;
-    if (content_encoding != NULL)
-        hdrs[nh++] = (struct sigv4_header){"content-encoding", content_encoding};
-    hdrs[nh++] = (struct sigv4_header){"content-md5", md5_b64};
-    hdrs[nh++] = (struct sigv4_header){"content-type", content_type};
+    if (nextra > MAX_SIGNED_HEADERS - 3) {
+        snprintf(err, errsz, "too many headers");
+        return S3_FAILED;
+    }
+    for (size_t i = 0; i < nextra; i++)
+        hdrs[nh++] = extra[i];
     hdrs[nh++] = (struct sigv4_header){"host", cfg->host};
     hdrs[nh++] = (struct sigv4_header){"x-amz-content-sha256", payload_hash};
     hdrs[nh++] = (struct sigv4_header){"x-amz-date", amz_date};
 
     char auth[1024];
-    if (sigv4_authorization("PUT", path, "", hdrs, nh, payload_hash, amz_date, cfg->region, "s3",
+    if (sigv4_authorization(method, path, query, hdrs, nh, payload_hash, amz_date, cfg->region, "s3",
                             cfg->access_key, cfg->secret_key, auth, sizeof auth) != 0) {
         snprintf(err, errsz, "failed to sign request");
         return S3_FAILED;
     }
 
-    bool ok = true;
+    struct sbuf url = {0};
+    sbuf_appendf(&url, "%s%s%s%s", cfg->endpoint, path, query[0] ? "?" : "", query);
+
+    bool ok = !url.oom;
     struct curl_slist *list = NULL;
     for (size_t i = 0; i < nh; i++)
         list = add_header(list, &ok, "%s: %s", hdrs[i].name, hdrs[i].value);
@@ -449,27 +448,30 @@ enum s3_result s3_put_object(s3_client *c, const char *key,
     explicit_bzero(auth, sizeof auth);
     if (!ok) {
         curl_slist_free_all(list);
-        snprintf(err, errsz, "out of memory building headers");
+        sbuf_free(&url);
+        snprintf(err, errsz, "out of memory building request");
         return S3_RETRYABLE;
     }
 
     struct upload_src src = {.data = data, .len = len, .off = 0};
-    struct resp_body body = {.len = 0};
-    body.buf[0] = '\0';
     char curl_err[CURL_ERROR_SIZE] = "";
 
     CURL *h = c->curl;
     curl_easy_reset(h); /* keeps the connection cache */
-    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_URL, url.p);
     curl_easy_setopt(h, CURLOPT_PATH_AS_IS, 1L);
-    curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
-    curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, (curl_off_t)len);
-    curl_easy_setopt(h, CURLOPT_READFUNCTION, read_cb);
-    curl_easy_setopt(h, CURLOPT_READDATA, &src);
-    curl_easy_setopt(h, CURLOPT_SEEKFUNCTION, seek_cb);
-    curl_easy_setopt(h, CURLOPT_SEEKDATA, &src);
+    if (upload) {
+        curl_easy_setopt(h, CURLOPT_UPLOAD, 1L);
+        curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, (curl_off_t)len);
+        curl_easy_setopt(h, CURLOPT_READFUNCTION, read_cb);
+        curl_easy_setopt(h, CURLOPT_READDATA, &src);
+        curl_easy_setopt(h, CURLOPT_SEEKFUNCTION, seek_cb);
+        curl_easy_setopt(h, CURLOPT_SEEKDATA, &src);
+    } else {
+        curl_easy_setopt(h, CURLOPT_HTTPGET, 1L);
+    }
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, resp);
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, list);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, curl_err);
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
@@ -498,7 +500,9 @@ enum s3_result s3_put_object(s3_client *c, const char *key,
     /* Drop our pointers into stack memory before returning. */
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, NULL);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, NULL);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, NULL);
     curl_slist_free_all(list);
+    sbuf_free(&url);
 
     if (cc != CURLE_OK) {
         snprintf(err, errsz, "%s%s%s", curl_easy_strerror(cc), curl_err[0] ? ": " : "", curl_err);
@@ -508,13 +512,18 @@ enum s3_result s3_put_object(s3_client *c, const char *key,
             return S3_FATAL;
         return S3_RETRYABLE;
     }
+    if (resp->sb.oom) {
+        snprintf(err, errsz, "out of memory reading the response");
+        return S3_RETRYABLE;
+    }
 
     if (status == 200)
         return S3_OK;
 
+    const char *body = resp->sb.p ? resp->sb.p : "";
     char code[128], message[256];
-    xml_field(body.buf, "Code", code, sizeof code);
-    xml_field(body.buf, "Message", message, sizeof message);
+    xml_field(body, "Code", code, sizeof code);
+    xml_field(body, "Message", message, sizeof message);
     snprintf(err, errsz, "HTTP %ld%s%s%s%s", status, code[0] ? " " : "", code,
              message[0] ? ": " : "", message);
 
@@ -530,4 +539,175 @@ enum s3_result s3_put_object(s3_client *c, const char *key,
         strcmp(code, "RequestTimeTooSkewed") == 0 || strcmp(code, "NoSuchBucket") == 0)
         return S3_FATAL;
     return S3_FAILED;
+}
+
+enum s3_result s3_put_object(s3_client *c, const char *key,
+                             const unsigned char *data, size_t len,
+                             const char *content_type, const char *content_encoding,
+                             char *err, size_t errsz)
+{
+    const struct s3_config *cfg = c->cfg;
+    err[0] = '\0';
+
+    if (key[0] == '\0' || strlen(key) > MAX_KEY_LEN) {
+        snprintf(err, errsz, "invalid object key length");
+        return S3_FAILED;
+    }
+
+    unsigned char md5[EVP_MAX_MD_SIZE];
+    unsigned int md5len = 0;
+    char md5_b64[32];
+    if (!EVP_Digest(data, len, md5, &md5len, EVP_md5(), NULL) || md5len != 16 ||
+        base64_encode(md5, 16, md5_b64, sizeof md5_b64) != 0) {
+        snprintf(err, errsz, "failed to hash payload");
+        return S3_FAILED;
+    }
+
+    /* Path-style URL: /<bucket>/<key>, key URI-encoded (slashes kept). */
+    char enc_key[MAX_KEY_LEN * 3 + 1];
+    char path[sizeof enc_key + 80];
+    if (uri_encode(key, false, enc_key, sizeof enc_key) != 0) {
+        snprintf(err, errsz, "object key too long");
+        return S3_FAILED;
+    }
+    snprintf(path, sizeof path, "/%s/%s", cfg->bucket, enc_key);
+
+    struct sigv4_header extra[3];
+    size_t ne = 0;
+    if (content_encoding != NULL)
+        extra[ne++] = (struct sigv4_header){"content-encoding", content_encoding};
+    extra[ne++] = (struct sigv4_header){"content-md5", md5_b64};
+    extra[ne++] = (struct sigv4_header){"content-type", content_type};
+
+    struct resp_body resp = {.limit = 4096};
+    enum s3_result r = s3_request(c, "PUT", path, "", true, data, len, extra, ne, &resp, err, errsz);
+    sbuf_free(&resp.sb);
+    return r;
+}
+
+/* Decodes the five predefined XML entities in place. Returns -1 on any
+ * other entity. */
+static int xml_unescape(char *s)
+{
+    static const struct {
+        const char *ent;
+        char c;
+    } ents[] = {{"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}};
+    char *w = s;
+    for (const char *r = s; *r;) {
+        if (*r != '&') {
+            *w++ = *r++;
+            continue;
+        }
+        size_t i;
+        for (i = 0; i < sizeof ents / sizeof ents[0]; i++) {
+            size_t n = strlen(ents[i].ent);
+            if (strncmp(r, ents[i].ent, n) == 0) {
+                *w++ = ents[i].c;
+                r += n;
+                break;
+            }
+        }
+        if (i == sizeof ents / sizeof ents[0])
+            return -1;
+    }
+    *w = '\0';
+    return 0;
+}
+
+/* Adds up <Size> of every <Contents> entry of a ListObjectsV2 page. */
+static int sum_page(const char *body, unsigned long long *bytes, unsigned long long *objects)
+{
+    for (const char *p = body; (p = strstr(p, "<Contents>")) != NULL;) {
+        const char *end = strstr(p, "</Contents>");
+        const char *size = strstr(p, "<Size>");
+        if (end == NULL || size == NULL || size > end)
+            return -1;
+        size += 6;
+        if (*size < '0' || *size > '9')
+            return -1;
+        char *stop;
+        errno = 0;
+        unsigned long long v = strtoull(size, &stop, 10);
+        if (errno != 0 || strncmp(stop, "</Size>", 7) != 0 || *bytes > ULLONG_MAX - v)
+            return -1;
+        *bytes += v;
+        (*objects)++;
+        p = end + 11;
+    }
+    return 0;
+}
+
+enum s3_result s3_bucket_usage(s3_client *c, int retries, unsigned long long *bytes,
+                               unsigned long long *objects, char *err, size_t errsz)
+{
+    char path[80];
+    snprintf(path, sizeof path, "/%s", c->cfg->bucket);
+    *bytes = 0;
+    *objects = 0;
+
+    char token[4096] = "";
+    char prev[4096] = "";
+    for (unsigned long page = 0;; page++) {
+        char enc[sizeof token * 3];
+        struct sbuf query = {0};
+        if (token[0] != '\0') {
+            if (uri_encode(token, true, enc, sizeof enc) != 0) {
+                snprintf(err, errsz, "continuation token too long");
+                return S3_FAILED;
+            }
+            sbuf_appendf(&query, "continuation-token=%s&", enc);
+        }
+        sbuf_appendf(&query, "list-type=2&max-keys=1000");
+        if (query.oom) {
+            sbuf_free(&query);
+            snprintf(err, errsz, "out of memory");
+            return S3_FAILED;
+        }
+
+        struct resp_body resp = {.limit = 16u << 20};
+        enum s3_result r = S3_FAILED;
+        for (int attempt = 1;; attempt++) {
+            if (cycle_should_stop()) {
+                sbuf_free(&query);
+                sbuf_free(&resp.sb);
+                snprintf(err, errsz, "interrupted");
+                return S3_RETRYABLE;
+            }
+            sbuf_free(&resp.sb);
+            resp.overflow = false;
+            r = s3_request(c, "GET", path, query.p, false, NULL, 0, NULL, 0, &resp, err, errsz);
+            if (r != S3_RETRYABLE || attempt >= retries)
+                break;
+            long long delay = attempt >= 6 ? 30 : (1LL << (attempt - 1));
+            log_warn("listing the bucket failed (%s); retrying in %llds", err, delay);
+            sleep_interruptible(delay);
+        }
+        sbuf_free(&query);
+        if (r != S3_OK) {
+            sbuf_free(&resp.sb);
+            return r;
+        }
+
+        const char *body = resp.sb.p ? resp.sb.p : "";
+        char truncated[16];
+        xml_field(body, "IsTruncated", truncated, sizeof truncated);
+        int bad = resp.overflow || strstr(body, "<ListBucketResult") == NULL ||
+                  sum_page(body, bytes, objects) != 0;
+        strcpy(prev, token);
+        token[0] = '\0';
+        if (!bad && strcmp(truncated, "true") == 0) {
+            xml_field(body, "NextContinuationToken", token, sizeof token);
+            bad = token[0] == '\0' || xml_unescape(token) != 0 || strcmp(token, prev) == 0;
+        }
+        sbuf_free(&resp.sb);
+        if (bad) {
+            snprintf(err, errsz, "unexpected ListObjectsV2 response (page %lu)", page + 1);
+            return S3_FAILED;
+        }
+        if (token[0] == '\0')
+            return S3_OK;
+        if ((page + 1) % 100 == 0)
+            log_info("listing the bucket: %llu objects so far", *objects);
+    }
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "offload.h"
+#include "quota.h"
 #include "tile.h"
 #include "util.h"
 
@@ -215,6 +216,8 @@ static void safe_delete(const char *path, const char *rel, const struct stat *up
 void offload_file(const struct offload_opts *o, s3_client *c, const char *path)
 {
     const char *rel = path + o->root_len + 1;
+    if (quota_full())
+        return; /* bucket size limit reached: the tile stays local */
     char key[1100];
     if (offload_object_key(o, rel, key, sizeof key) != 0) {
         log_error("%s: object key would exceed 1024 bytes; skipped", rel);
@@ -291,16 +294,24 @@ void offload_file(const struct offload_opts *o, s3_client *c, const char *path)
         goto out;
     }
 
+    /* Keep the bucket under --max-bucket-size: reserve before uploading. */
+    if (!quota_reserve((unsigned long long)size)) {
+        log_debug("%s: would exceed the bucket size limit; kept locally", rel);
+        goto out;
+    }
+
     enum s3_result r = S3_FAILED;
     char err[512] = "";
+    bool attempted = false;
     for (int attempt = 1;; attempt++) {
-        if (cycle_should_stop())
-            goto out; /* interrupted: not a failure, the file stays */
-        r = s3_put_object(c, key, buf, size, ctype, cenc, err, sizeof err);
-        if (r != S3_RETRYABLE || attempt >= o->retries)
+        if (cycle_should_stop()) {
+            r = S3_RETRYABLE; /* interrupted: not a failure, the file stays */
             break;
-        if (cycle_should_stop())
-            goto out;
+        }
+        attempted = true;
+        r = s3_put_object(c, key, buf, size, ctype, cenc, err, sizeof err);
+        if (r != S3_RETRYABLE || attempt >= o->retries || cycle_should_stop())
+            break;
         long long delay = attempt >= 6 ? 30 : (1LL << (attempt - 1));
         log_warn("%s: upload attempt %d/%d failed (%s); retrying in %llds", rel, attempt, o->retries, err,
                  delay);
@@ -308,6 +319,13 @@ void offload_file(const struct offload_opts *o, s3_client *c, const char *path)
     }
     free(buf);
     buf = NULL;
+    if (r == S3_OK) {
+        quota_commit((unsigned long long)size);
+    } else {
+        quota_release((unsigned long long)size);
+        if (r == S3_RETRYABLE && attempted)
+            quota_mark_uncertain(); /* the PUT may have landed anyway */
+    }
 
     if (r != S3_OK && r != S3_FATAL && cycle_should_stop())
         return; /* aborted by a shutdown, not a real failure */

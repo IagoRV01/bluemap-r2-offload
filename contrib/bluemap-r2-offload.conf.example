@@ -11,6 +11,11 @@ secret_access_key = your-secret-access-key
 
 bucket = bluemap-tiles
 
+# Maximum size of the bucket. Once reached, the remaining tiles stay local.
+# GB/MB are decimal, GiB/MiB binary; "0" disables the limit. Default: 9.5GB
+# (a margin under the 10 GB of R2's free tier).
+# max_bucket_size = 9.5GB
+
 # Optional: prefix for every object key (no leading slash needed)
 # prefix = survival
 

@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include "offload.h"
+#include "quota.h"
 #include "s3.h"
 #include "tile.h"
 #include "util.h"
@@ -27,6 +28,8 @@
 #include <unistd.h>
 
 #define DEFAULT_CONFIG "/etc/bluemap-r2-offload.conf"
+/* 9.5 GB (decimal): leaves a margin under the 10 GB of R2's free tier. */
+#define DEFAULT_MAX_BUCKET_SIZE "9.5GB"
 #define QUEUE_CAPACITY 4096
 #define MAX_JOBS 64
 
@@ -46,6 +49,8 @@ struct app_config {
     char account_id[128];
     char endpoint[512];
     char prefix[512];
+    char max_bucket_size[32];
+    char state_dir[1024];
     struct s3_config s3;
 };
 
@@ -67,6 +72,8 @@ static const struct cfg_key cfg_keys[] = {
     {"region", "R2_REGION", CFG_FIELD(s3.region)},
     {"prefix", "R2_PREFIX", CFG_FIELD(prefix)},
     {"ca_bundle", "R2_CA_BUNDLE", CFG_FIELD(s3.ca_bundle)},
+    {"max_bucket_size", "R2_MAX_BUCKET_SIZE", CFG_FIELD(max_bucket_size)},
+    {"state_dir", "R2_STATE_DIR", CFG_FIELD(state_dir)},
 };
 
 static const struct cfg_key *find_key(const char *name)
@@ -382,10 +389,115 @@ static unsigned long long g_max_files;
 static unsigned long long g_queued;
 static bool g_limit_hit;
 
+static unsigned long long g_quota_limit;
+static long long g_resync_interval = 24 * 3600;
+static bool g_force_resync;
+static char g_state_path[PATH_MAX];
+static struct quota_state g_qstate;
+
+static void fmt_bytes(unsigned long long b, char *out, size_t outsz);
+
+/* Before a scan: find out how full the bucket is, from the saved state when
+ * it is recent and was closed cleanly, otherwise by listing the bucket.
+ * Returns true to go on with the scan; otherwise *rc says how to finish. */
+static bool quota_begin(int *rc)
+{
+    *rc = EXIT_OK;
+    quota_init(0, 0); /* nothing carried over from a previous scan */
+    if (g_opts.dry_run || g_quota_limit == 0)
+        return true;
+
+    struct quota_state *st = &g_qstate;
+    long long now = (long long)time(NULL);
+    int lr = quota_state_load(g_state_path, st);
+    const char *why = NULL;
+    if (g_force_resync)
+        why = "--resync";
+    else if (lr != 0)
+        why = "no saved state";
+    else if (strcmp(st->endpoint, g_cfg.s3.endpoint) != 0 || strcmp(st->bucket, g_cfg.s3.bucket) != 0)
+        why = "different bucket";
+    else if (!st->clean)
+        why = "previous run did not finish cleanly";
+    else if (st->synced > now || now - st->synced >= g_resync_interval)
+        why = "periodic check";
+
+    if (why != NULL) {
+        log_info("measuring bucket usage (%s)...", why);
+        s3_client *c = s3_client_new(&g_cfg.s3);
+        if (c == NULL) {
+            log_error("failed to initialise HTTP client");
+            *rc = EXIT_FATAL;
+            return false;
+        }
+        unsigned long long bytes = 0, objects = 0;
+        char err[512] = "";
+        enum s3_result r = s3_bucket_usage(c, g_opts.retries, &bytes, &objects, err, sizeof err);
+        s3_client_free(c);
+        if (r != S3_OK) {
+            if (stop_requested())
+                return false; /* interrupted by a signal */
+            log_error("cannot measure the bucket size (%s); nothing will be uploaded", err);
+            if (r == S3_FATAL) {
+                atomic_store(&g_fatal, true);
+                request_stop();
+                *rc = EXIT_FATAL;
+            } else {
+                *rc = EXIT_SOME_FAILED;
+            }
+            return false;
+        }
+        memset(st, 0, sizeof *st);
+        snprintf(st->endpoint, sizeof st->endpoint, "%s", g_cfg.s3.endpoint);
+        snprintf(st->bucket, sizeof st->bucket, "%s", g_cfg.s3.bucket);
+        st->bytes = bytes;
+        st->objects = objects;
+        st->synced = now;
+        g_force_resync = false;
+    }
+
+    /* Mark the state dirty before uploading anything: if this run dies,
+     * the next one will not trust a total that misses its uploads. */
+    st->clean = false;
+    if (quota_state_save(g_state_path, st) != 0) {
+        log_error("cannot record bucket usage; nothing will be uploaded");
+        *rc = EXIT_SOME_FAILED;
+        return false;
+    }
+    quota_init(g_quota_limit, st->bytes);
+
+    char used[32], limit[32];
+    fmt_bytes(st->bytes, used, sizeof used);
+    fmt_bytes(g_quota_limit, limit, sizeof limit);
+    if (quota_full()) {
+        log_warn("bucket already holds %s, the limit is %s: nothing will be uploaded", used, limit);
+        return false;
+    }
+    log_info("bucket usage: %s of %s", used, limit);
+    return true;
+}
+
+/* After a scan: save the new estimate. It stays "dirty" when some upload
+ * ended in an unknown state, so that the next run lists the bucket. */
+static void quota_end(void)
+{
+    if (!quota_enabled())
+        return;
+    g_qstate.bytes = quota_used();
+    g_qstate.clean = !quota_uncertain();
+    quota_state_save(g_state_path, &g_qstate);
+    if (quota_full()) {
+        char used[32], limit[32];
+        fmt_bytes(quota_used(), used, sizeof used);
+        fmt_bytes(quota_limit(), limit, sizeof limit);
+        log_warn("bucket size limit reached (%s of %s): the remaining tiles stay local", used, limit);
+    }
+}
+
 static int walk_cb(const char *fpath, const struct stat *sb, int type, struct FTW *ftw)
 {
     (void)ftw;
-    if (cycle_should_stop())
+    if (cycle_should_stop() || quota_full())
         return FTW_STOP;
 
     switch (type) {
@@ -494,6 +606,14 @@ static int run_cycle(int jobs, unsigned long generation)
     offload_begin_cycle(generation);
     g_queued = 0;
     g_limit_hit = false;
+
+    int qrc;
+    if (!quota_begin(&qrc)) {
+        if (qrc == EXIT_OK)
+            quota_end(); /* full or interrupted: keep the state clean */
+        return qrc;
+    }
+
     if (queue_init(&g_queue) != 0) {
         log_error("failed to initialise work queue");
         return EXIT_FATAL;
@@ -529,6 +649,7 @@ static int run_cycle(int jobs, unsigned long generation)
         pthread_join(threads[i], NULL);
     queue_destroy(&g_queue); /* frees what was left after a stop */
     clear_cycle_abort(); /* a failed scan must not cut the daemon's sleep short */
+    quota_end();
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
@@ -601,6 +722,14 @@ static void usage(FILE *out)
             "      --max-size SIZE     skip files larger than SIZE (default: 64M)\n"
             "      --max-files N       offload at most N files per scan (default: unlimited)\n"
             "      --retries N         upload attempts per file, 1-20 (default: 5)\n"
+            "      --max-bucket-size SIZE  never let the bucket grow beyond SIZE\n"
+            "                          (default: " DEFAULT_MAX_BUCKET_SIZE "; 0 = no limit). GB/MB are\n"
+            "                          decimal, GiB/MiB (and G/M) binary\n"
+            "      --resync-interval DURATION  how often the bucket is listed to measure\n"
+            "                          its real size (default: 24h; 0 = every scan)\n"
+            "      --resync            list the bucket now, whatever the saved state says\n"
+            "      --state-dir DIR     where the bucket usage is remembered (default:\n"
+            "                          $STATE_DIRECTORY, else ~/.local/state/bluemap-r2-offload)\n"
             "  -d, --daemon            keep running, scanning every --interval\n"
             "  -i, --interval DURATION time between scans in daemon mode (default: 1h)\n"
             "  -v, --verbose           log every file\n"
@@ -617,10 +746,13 @@ static void usage(FILE *out)
             "  region             R2_REGION             signing region (default: auto)\n"
             "  prefix             R2_PREFIX             object key prefix\n"
             "  ca_bundle          R2_CA_BUNDLE          custom CA certificate bundle\n"
+            "  max_bucket_size    R2_MAX_BUCKET_SIZE    same as --max-bucket-size\n"
+            "  state_dir          R2_STATE_DIR          same as --state-dir\n"
             "Environment variables override the file; command-line options override both.\n"
             "\n"
             "Exit status: 0 ok, 1 some files failed, 2 usage/config error,\n"
-            "             3 fatal upload error (credentials, bucket...), 4 already running.\n",
+            "             3 fatal upload error (credentials, bucket...), 4 already running.\n"
+            "Reaching --max-bucket-size is not an error: the remaining tiles stay local.\n",
             MAX_JOBS);
 }
 
@@ -628,7 +760,10 @@ int main(int argc, char **argv)
 {
     log_init();
 
-    enum { OPT_LOWRES = 256, OPT_ENCODING, OPT_MAX_SIZE, OPT_MAX_FILES, OPT_RETRIES };
+    enum {
+        OPT_LOWRES = 256, OPT_ENCODING, OPT_MAX_SIZE, OPT_MAX_FILES, OPT_RETRIES,
+        OPT_MAX_BUCKET, OPT_RESYNC_INTERVAL, OPT_RESYNC, OPT_STATE_DIR,
+    };
     static const struct option longopts[] = {
         {"config", required_argument, NULL, 'c'},
         {"min-age", required_argument, NULL, 'a'},
@@ -640,6 +775,10 @@ int main(int argc, char **argv)
         {"max-size", required_argument, NULL, OPT_MAX_SIZE},
         {"max-files", required_argument, NULL, OPT_MAX_FILES},
         {"retries", required_argument, NULL, OPT_RETRIES},
+        {"max-bucket-size", required_argument, NULL, OPT_MAX_BUCKET},
+        {"resync-interval", required_argument, NULL, OPT_RESYNC_INTERVAL},
+        {"resync", no_argument, NULL, OPT_RESYNC},
+        {"state-dir", required_argument, NULL, OPT_STATE_DIR},
         {"daemon", no_argument, NULL, 'd'},
         {"interval", required_argument, NULL, 'i'},
         {"verbose", no_argument, NULL, 'v'},
@@ -651,6 +790,8 @@ int main(int argc, char **argv)
 
     const char *config_path = NULL;
     const char *cli_prefix = NULL;
+    const char *cli_max_bucket = NULL;
+    const char *cli_state_dir = NULL;
     long jobs = 4;
     long retries = 5;
     long long interval = 3600;
@@ -711,6 +852,21 @@ int main(int argc, char **argv)
                 log_error("invalid --retries '%s' (1-20)", optarg);
                 return EXIT_USAGE;
             }
+            break;
+        case OPT_MAX_BUCKET:
+            cli_max_bucket = optarg;
+            break;
+        case OPT_RESYNC_INTERVAL:
+            if (parse_duration(optarg, &g_resync_interval) != 0) {
+                log_error("invalid --resync-interval '%s'", optarg);
+                return EXIT_USAGE;
+            }
+            break;
+        case OPT_RESYNC:
+            g_force_resync = true;
+            break;
+        case OPT_STATE_DIR:
+            cli_state_dir = optarg;
             break;
         case 'd':
             daemon_mode = true;
@@ -774,9 +930,22 @@ int main(int argc, char **argv)
         if (set_value(&g_cfg, k, cli_prefix, "--prefix") != 0)
             return EXIT_USAGE;
     }
+    if (cli_state_dir != NULL) {
+        const struct cfg_key *k = find_key("state_dir");
+        if (set_value(&g_cfg, k, cli_state_dir, "--state-dir") != 0)
+            return EXIT_USAGE;
+    }
     if (finalize_config(&g_cfg, !g_opts.dry_run) != 0)
         return EXIT_USAGE;
     strcpy(g_opts.prefix, g_cfg.prefix);
+
+    const char *mbs = cli_max_bucket ? cli_max_bucket
+                      : g_cfg.max_bucket_size[0] ? g_cfg.max_bucket_size
+                                                 : DEFAULT_MAX_BUCKET_SIZE;
+    if (parse_size(mbs, &g_quota_limit) != 0) {
+        log_error("invalid bucket size limit '%s' (e.g. 9.5GB, 8GiB, 0 for none)", mbs);
+        return EXIT_USAGE;
+    }
 
     /* Refuse to run twice on the same tree. The lock lives as long as the
      * process (released by the kernel even on a crash). */
@@ -788,6 +957,27 @@ int main(int argc, char **argv)
         }
         log_error("cannot lock %s: %s", g_opts.root, strerror(errno));
         return EXIT_USAGE;
+    }
+
+    /* One process at a time per bucket, so that two writers never spend the
+     * same remaining space. Held, like the root lock, until exit. */
+    int quota_lockfd = -1;
+    if (!g_opts.dry_run && g_quota_limit > 0) {
+        char dir[PATH_MAX - 128]; /* room for "/usage-<bucket>.state" */
+        if (quota_state_dir(g_cfg.state_dir[0] ? g_cfg.state_dir : NULL, dir, sizeof dir) != 0)
+            return EXIT_USAGE;
+        quota_lockfd = quota_lock(dir, g_cfg.s3.bucket);
+        if (quota_lockfd == -2) {
+            log_error("another bluemap-r2-offload is already uploading to bucket %s", g_cfg.s3.bucket);
+            return EXIT_LOCKED;
+        }
+        if (quota_lockfd < 0)
+            return EXIT_USAGE;
+        if (snprintf(g_state_path, sizeof g_state_path, "%s/usage-%.63s.state", dir, g_cfg.s3.bucket) >=
+            (int)sizeof g_state_path) {
+            log_error("state directory path is too long");
+            return EXIT_USAGE;
+        }
     }
 
     /* Uploading tiles that can then not be deleted would re-upload (and
@@ -821,6 +1011,8 @@ int main(int argc, char **argv)
     if (!g_opts.dry_run)
         log_info("offloading tiles older than %llds to %s/%s/%s", g_opts.min_age, g_cfg.s3.endpoint,
                  g_cfg.s3.bucket, g_opts.prefix);
+    else if (g_quota_limit > 0)
+        log_info("dry run: the bucket size limit is not checked");
 
     int rc;
     unsigned long generation = 0;
@@ -842,6 +1034,8 @@ int main(int argc, char **argv)
 
     curl_global_cleanup();
     explicit_bzero(&g_cfg, sizeof g_cfg);
+    if (quota_lockfd >= 0)
+        close(quota_lockfd);
     close(lockfd);
     return rc;
 }

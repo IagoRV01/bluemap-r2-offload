@@ -4,6 +4,8 @@ Programa en C para Linux que busca los tiles de [BlueMap](https://bluemap.blueco
 
 Sirve para que un mapa grande no ocupe gigas en el servidor de Minecraft: los tiles recientes se quedan en disco y los antiguos pasan a R2, desde donde los sirve el servidor web (ver [Servir los tiles desde R2](#servir-los-tiles-desde-r2)).
 
+Por defecto **el bucket nunca pasa de 9,5 GB**, por debajo de los 10 GB del plan gratuito de R2 (ver [Límite de tamaño del bucket](#límite-de-tamaño-del-bucket)).
+
 ```text
 $ bluemap-r2-offload -c /etc/bluemap-r2-offload.conf /srv/minecraft/bluemap/web
 2026-12-10 21:16:31 INFO  offloading tiles older than 86400s to https://<id>.r2.cloudflarestorage.com/bluemap-tiles/
@@ -17,7 +19,8 @@ $ bluemap-r2-offload -c /etc/bluemap-r2-offload.conf /srv/minecraft/bluemap/web
 2. Selecciona **solo** los ficheros con la estructura exacta de un tile hires de BlueMap: `maps/<mapa>/tiles/0/x…/z….prbm` con o sin compresión (`.gz`, `.deflate`, `.zst`, `.lz4`), además de `.json[.gz]` de BlueMap 3.x.
 3. Descarta los que se modificaron hace menos de `--min-age` (por defecto 24 h).
 4. Lee cada tile en memoria, comprueba que no cambió durante la lectura y lo sube con un `PutObject` firmado con AWS SigV4. La firma incluye el SHA-256 del contenido y además se envía `Content-MD5`, así que R2 rechaza cualquier subida corrupta.
-5. Solo si R2 responde `200 OK`, borra el fichero local de forma segura (ver más abajo).
+5. Antes de cada subida, comprueba que el tile cabe en el límite de tamaño del bucket. Si no cabe, se queda en local.
+6. Solo si R2 responde `200 OK`, borra el fichero local de forma segura (ver más abajo).
 
 La clave del objeto en R2 es la ruta relativa al directorio indicado, por ejemplo `maps/world/tiles/0/x1/z-2.prbm.gz`, con un prefijo opcional delante.
 
@@ -85,6 +88,8 @@ sudo nano /etc/bluemap-r2-offload.conf
 | `region` | `R2_REGION` | Opcional, por defecto `auto` |
 | `prefix` | `R2_PREFIX` | Opcional, prefijo para las claves |
 | `ca_bundle` | `R2_CA_BUNDLE` | Opcional, bundle de certificados CA propio |
+| `max_bucket_size` | `R2_MAX_BUCKET_SIZE` | Opcional, tamaño máximo del bucket (por defecto `9.5GB`; `0` = sin límite) |
+| `state_dir` | `R2_STATE_DIR` | Opcional, directorio donde se guarda el uso del bucket |
 
 Las variables de entorno tienen prioridad sobre el fichero y las opciones de línea de comandos sobre ambos. Si no pasas `-c`, se lee `/etc/bluemap-r2-offload.conf` cuando existe. Los secretos no se aceptan como argumentos para que no aparezcan en `ps`.
 
@@ -104,6 +109,11 @@ bluemap-r2-offload [OPCIONES] WEBROOT
       --max-size TAMAÑO   ignorar ficheros mayores (por defecto 64M)
       --max-files N       procesar como máximo N ficheros por escaneo
       --retries N         intentos por fichero, 1-20 (por defecto 5)
+      --max-bucket-size TAMAÑO  tamaño máximo del bucket (por defecto 9.5GB; 0 = sin límite)
+      --resync-interval DURACIÓN  cada cuánto se lista el bucket para medir su tamaño
+                          real (por defecto 24h; 0 = en cada escaneo)
+      --resync            listar el bucket ahora, diga lo que diga el estado guardado
+      --state-dir DIR     dónde se recuerda el uso del bucket
   -d, --daemon            seguir en marcha y escanear cada --interval
   -i, --interval DURACIÓN intervalo entre escaneos en modo daemon (por defecto 1h)
   -v, --verbose           registrar cada fichero
@@ -124,6 +134,20 @@ Para una primera prueba real con pocos ficheros:
 bluemap-r2-offload --max-files 20 -v /srv/minecraft/bluemap/web
 ```
 
+### Límite de tamaño del bucket
+
+Por defecto el bucket se limita a **9,5 GB** (9.500.000.000 bytes, en GB decimales, que es la opción más estricta), para no salir de los 10 GB del plan gratuito de R2. Se cambia con `--max-bucket-size` o `max_bucket_size` (`8GB`, `9,5GB`, `20GiB`…), y `0` lo desactiva. `GB`/`MB` son unidades decimales y `GiB`/`MiB` (o `G`/`M`) binarias.
+
+Funcionamiento:
+
+- **Medición real.** Se listan todos los objetos del bucket con `ListObjectsV2` y se suman sus tamaños. Se cuenta todo el bucket, no solo los tiles de este programa.
+- **Sin listar en cada ejecución.** El total se guarda en `usage-<bucket>.state`, dentro del directorio de estado: `$STATE_DIRECTORY` (systemd), o si no `~/.local/state/bluemap-r2-offload`. Solo se vuelve a listar una vez al día (`--resync-interval`), si cambia el bucket o el endpoint, o si la ejecución anterior no terminó limpia (crash, `kill -9`, subidas con resultado incierto). Listar cuesta una operación de clase A por cada 1000 objetos.
+- **Reserva antes de subir.** Cada subida reserva su tamaño antes de enviarse, así que los hilos en paralelo nunca pasan del límite entre todos. Cuando un tile no cabe, el escaneo se detiene y el resto se queda en local. **No es un error**: el código de salida es 0 y se registra un aviso.
+- **Sobrescrituras.** Si un tile re-renderizado sobrescribe un objeto, se cuenta dos veces hasta el siguiente listado diario. Es una sobreestimación segura: nunca permite pasar del límite.
+- **Un proceso por bucket.** Dos instancias que suban al mismo bucket desde la misma máquina se bloquean mutuamente (código 4). Si subes al mismo bucket desde **varias máquinas**, o lo usas para otras cosas, baja el límite para dejar margen o usa `--resync-interval 0`.
+- **El plan gratuito es por cuenta, no por bucket.** Si tienes otros buckets en la cuenta, ajusta el límite a lo que quede libre.
+- **Dry run.** En `-n` no se comprueba el límite ni se hace ninguna petición.
+
 ### Ejecución periódica con systemd
 
 En [`contrib/`](contrib/) hay una unidad *oneshot* con hardening y un timer horario. Ajusta `User`, `Group` y las rutas, y después:
@@ -135,7 +159,7 @@ sudo systemctl enable --now bluemap-r2-offload.timer
 journalctl -u bluemap-r2-offload.service
 ```
 
-El programa debe ejecutarse con un usuario que pueda borrar los ficheros de BlueMap. Con journald, los niveles de log se envían como prioridades de syslog.
+El programa debe ejecutarse con un usuario que pueda borrar los ficheros de BlueMap. La unidad usa `StateDirectory=` para guardar el uso del bucket en `/var/lib/bluemap-r2-offload`. Con journald, los niveles de log se envían como prioridades de syslog.
 
 Como alternativa al timer existe el modo `--daemon --interval 1h`.
 
@@ -143,8 +167,8 @@ Como alternativa al timer existe el modo `--daemon --interval 1h`.
 
 | Código | Significado |
 |---|---|
-| 0 | Todo correcto, o parado limpiamente con una señal |
-| 1 | Algún fichero falló, o se abandonó el escaneo por fallos de red |
+| 0 | Todo correcto, parado limpiamente con una señal, o límite del bucket alcanzado |
+| 1 | Algún fichero falló, se abandonó el escaneo por fallos de red, o no se pudo medir el bucket |
 | 2 | Error de uso o de configuración |
 | 3 | Error fatal de subida (credenciales, bucket, endpoint, reloj) |
 | 4 | Ya hay otra instancia trabajando sobre ese directorio |
@@ -176,8 +200,8 @@ aws s3 sync s3://bluemap-tiles/ /srv/minecraft/bluemap/web/ \
 make test
 ```
 
-- `tests/unit_tests.c`: firma SigV4 contra los vectores oficiales de AWS, codificación URI, base64, parsers, endpoints y clasificación de tiles (121 comprobaciones).
-- `tests/integration.sh`: 116 comprobaciones de extremo a extremo contra `tests/fake_s3.py`, un servidor S3 que **verifica la firma con botocore** (una implementación independiente), el SHA-256 y el MD5. Además inyecta fallos: errores 500, rechazos, credenciales incorrectas, red caída y BlueMap reescribiendo un tile en mitad de la subida (con rename atómico, en el sitio o borrándolo). También cubre el lock, SIGTERM, el modo daemon, la recuperación tras un crash, ficheros de 5 MiB y cientos de ficheros en paralelo.
+- `tests/unit_tests.c`: firma SigV4 contra los vectores oficiales de AWS, codificación URI, base64, parsers (incluidos tamaños como `9,5GB`), endpoints y clasificación de tiles (140 comprobaciones).
+- `tests/integration.sh`: 154 comprobaciones de extremo a extremo contra `tests/fake_s3.py`, un servidor S3 que **verifica la firma con botocore** (una implementación independiente), el SHA-256 y el MD5. Además inyecta fallos: errores 500, rechazos, credenciales incorrectas, red caída y BlueMap reescribiendo un tile en mitad de la subida (con rename atómico, en el sitio o borrándolo). También cubre el lock, SIGTERM, el modo daemon, la recuperación tras un crash, ficheros de 5 MiB y cientos de ficheros en paralelo, y el límite del bucket: respeto del límite con subidas en paralelo, reutilización del estado guardado, listado forzado por estado sucio o `--resync`, paginación con claves y tokens con caracteres especiales, y fallos del listado.
 
 Las pruebas de integración necesitan Python con botocore (`apt install python3-botocore`, o `PYTHON=/ruta/a/venv/bin/python make test`). Sin botocore se marcan como omitidas. La CI ejecuta todo con gcc y clang, y también con AddressSanitizer y UBSan.
 

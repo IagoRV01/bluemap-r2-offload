@@ -158,7 +158,26 @@ static void test_parsers(void)
     CHECK(parse_size("64M", &b) == 0 && b == 64ULL << 20);
     CHECK(parse_size("1k", &b) == 0 && b == 1024);
     CHECK(parse_size("10", &b) == 0 && b == 10);
-    CHECK(parse_size("1T", &b) == -1);
+    CHECK(parse_size("1T", &b) == 0 && b == 1ULL << 40);
+    CHECK(parse_size("9.5GB", &b) == 0 && b == 9500000000ULL);
+    CHECK(parse_size("9.5G", &b) == 0 && b == 9ULL * (1ULL << 30) + (1ULL << 29));
+    CHECK(parse_size("8GiB", &b) == 0 && b == 8ULL << 30);
+    CHECK(parse_size("1.5k", &b) == 0 && b == 1536);
+    CHECK(parse_size("0.001KB", &b) == 0 && b == 1);
+    CHECK(parse_size("2.25MB", &b) == 0 && b == 2250000);
+    CHECK(parse_size("0", &b) == 0 && b == 0);
+    CHECK(parse_size("100B", &b) == 0 && b == 100);
+    CHECK(parse_size("1.5", &b) == -1);       /* fraction of a byte */
+    CHECK(parse_size("1.", &b) == -1);
+    CHECK(parse_size(".5G", &b) == -1);
+    CHECK(parse_size("1.1234567891GB", &b) == -1); /* more than 9 decimals */
+    CHECK(parse_size("9.5 GB", &b) == -1);
+    CHECK(parse_size("9,5GB", &b) == 0 && b == 9500000000ULL);
+    CHECK(parse_size("9,5,1GB", &b) == -1);
+    CHECK(parse_size("1gb", &b) == -1);
+    CHECK(parse_size("16777216TB", &b) == 0);
+    CHECK(parse_size("18446744TB", &b) == 0);
+    CHECK(parse_size("18446745TB", &b) == -1);
     CHECK(parse_size("-1", &b) == -1);
     CHECK(parse_size("18446744073709551615G", &b) == -1);
 

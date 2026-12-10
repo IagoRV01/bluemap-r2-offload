@@ -9,6 +9,9 @@ Type=oneshot
 User=minecraft
 Group=minecraft
 ExecStart=/usr/local/bin/bluemap-r2-offload -c /etc/bluemap-r2-offload.conf /srv/minecraft/bluemap/web
+# Remembers the bucket size between runs (/var/lib/bluemap-r2-offload).
+StateDirectory=bluemap-r2-offload
+StateDirectoryMode=0700
 Nice=10
 IOSchedulingClass=idle
 

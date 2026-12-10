@@ -12,6 +12,11 @@ Fault injection:
   --mutate-substr S      while handling a PUT whose key contains S, modify the
   --mutate-root DIR      local tile DIR/<key> (once per key), simulating BlueMap
   --mutate-mode MODE     re-rendering it mid-upload: atomic | inplace | delete
+  --list-status CODE     answer ListObjectsV2 with this HTTP error
+  --page-size N          ListObjectsV2 page size (default 1000)
+
+ListObjectsV2 (GET /<bucket>?list-type=2) lists the files under --store,
+paginated with opaque continuation tokens containing '+', '/' and '='.
 """
 import argparse
 import base64
@@ -37,6 +42,11 @@ AUTH_RE = re.compile(
 lock = threading.Lock()
 put_count = 0
 mutated = set()
+
+
+def xml_escape(s):
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&apos;"))
 
 
 def xml_error(code, message):
@@ -161,7 +171,49 @@ class Handler(BaseHTTPRequestHandler):
             os.unlink(local)
 
     def do_GET(self):
-        self.reply(405, xml_error("MethodNotAllowed", "only PUT"))
+        problem = self.check_signature(b"")
+        if problem:
+            code = "InvalidAccessKeyId" if problem == "InvalidAccessKeyId" else "SignatureDoesNotMatch"
+            return self.reply(403, xml_error(code, problem))
+        if self.headers["x-amz-content-sha256"] != hashlib.sha256(b"").hexdigest():
+            return self.reply(400, xml_error("XAmzContentSHA256Mismatch", "sha256 mismatch"))
+        parts = urllib.parse.urlsplit(self.path)
+        bucket = urllib.parse.unquote(parts.path).strip("/")
+        if bucket != ARGS.bucket:
+            return self.reply(404, xml_error("NoSuchBucket", bucket))
+        q = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+        if q.get("list-type") != ["2"]:
+            return self.reply(400, xml_error("InvalidArgument", "only ListObjectsV2"))
+        if ARGS.list_status:
+            return self.reply(ARGS.list_status, xml_error("InternalError" if ARGS.list_status >= 500
+                                                          else "AccessDenied", "injected"))
+        page = min(int(q.get("max-keys", ["1000"])[0]), ARGS.page_size)
+        objs = []
+        for dirpath, dirnames, files in os.walk(ARGS.store):
+            dirnames[:] = [d for d in dirnames if not (dirpath == ARGS.store and d == ".meta")]
+            for f in files:
+                full = os.path.join(dirpath, f)
+                objs.append((os.path.relpath(full, ARGS.store), os.path.getsize(full)))
+        objs.sort()
+        start = 0
+        if "continuation-token" in q:
+            token = q["continuation-token"][0]
+            last = base64.b64decode(token[len("t+/"):]).decode()
+            start = next((i for i, (k, _) in enumerate(objs) if k > last), len(objs))
+        chunk = objs[start:start + page]
+        truncated = start + page < len(objs)
+        out = ['<?xml version="1.0" encoding="UTF-8"?>',
+               '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+               f"<Name>{ARGS.bucket}</Name><KeyCount>{len(chunk)}</KeyCount>",
+               f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>"]
+        for k, size in chunk:
+            out.append(f"<Contents><Key>{xml_escape(k)}</Key><Size>{size}</Size>"
+                       "<StorageClass>STANDARD</StorageClass></Contents>")
+        if truncated:
+            token = "t+/" + base64.b64encode(chunk[-1][0].encode()).decode()
+            out.append(f"<NextContinuationToken>{xml_escape(token)}</NextContinuationToken>")
+        out.append("</ListBucketResult>")
+        self.reply(200, "".join(out).encode(), {"Content-Type": "application/xml"})
 
 
 def main():
@@ -179,6 +231,8 @@ def main():
     p.add_argument("--mutate-substr")
     p.add_argument("--mutate-root")
     p.add_argument("--mutate-mode", choices=["atomic", "inplace", "delete"], default="atomic")
+    p.add_argument("--list-status", type=int, default=0)
+    p.add_argument("--page-size", type=int, default=1000)
     ARGS = p.parse_args()
     os.makedirs(ARGS.store, exist_ok=True)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
