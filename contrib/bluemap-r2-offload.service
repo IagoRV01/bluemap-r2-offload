@@ -1,0 +1,29 @@
+[Unit]
+Description=Offload BlueMap tiles not modified for 24h to Cloudflare R2
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Run as the user that owns the BlueMap files (it must be able to delete them).
+User=minecraft
+Group=minecraft
+ExecStart=/usr/local/bin/bluemap-r2-offload -c /etc/bluemap-r2-offload.conf /srv/minecraft/bluemap/web
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening: the only writable path is the BlueMap web root.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/minecraft/bluemap/web
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

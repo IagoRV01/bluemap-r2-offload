@@ -1,0 +1,3 @@
+*.o
+/bluemap-r2-offload
+/tests/unit_tests

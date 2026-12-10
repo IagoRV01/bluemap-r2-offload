@@ -1,0 +1,24 @@
+# /etc/bluemap-r2-offload.conf
+# Protect this file: it contains a secret.
+#   chown minecraft: /etc/bluemap-r2-offload.conf && chmod 600 /etc/bluemap-r2-offload.conf
+
+# Cloudflare account ID (Dashboard -> R2 -> "Account ID")
+account_id = 0123456789abcdef0123456789abcdef
+
+# R2 API token with "Object Read & Write" permission, ideally scoped to the bucket
+access_key_id = your-access-key-id
+secret_access_key = your-secret-access-key
+
+bucket = bluemap-tiles
+
+# Optional: prefix for every object key (no leading slash needed)
+# prefix = survival
+
+# Optional: endpoint override, e.g. for buckets with an EU jurisdiction
+# endpoint = https://0123456789abcdef0123456789abcdef.eu.r2.cloudflarestorage.com
+
+# Optional: signing region (R2 uses "auto")
+# region = auto
+
+# Optional: custom CA bundle for TLS verification
+# ca_bundle = /etc/ssl/certs/ca-certificates.crt
